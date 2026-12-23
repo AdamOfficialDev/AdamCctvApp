@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">WatchNode</string>
+    <string name="notification_channel_name">Status CCTV WatchNode</string>
+    <string name="notification_channel_desc">Notifikasi aktif saat kamera CCTV dan server lokal berjalan</string>
+    <string name="notification_title_running">WatchNode Aktif</string>
+    <string name="notification_action_stop">Hentikan</string>
+    <string name="nav_monitor">Monitor</string>
+    <string name="nav_history">Riwayat</string>
+    <string name="nav_settings">Pengaturan</string>
+</resources>
