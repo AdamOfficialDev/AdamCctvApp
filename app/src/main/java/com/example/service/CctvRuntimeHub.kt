@@ -2,7 +2,9 @@ package com.example.service
 
 import androidx.camera.core.Preview
 import com.example.core.config.CameraFacing
+import com.example.core.config.MotionSensitivity
 import com.example.core.config.ResolutionPreset
+import com.example.core.config.ServerConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,6 +29,15 @@ data class CctvServiceState(
     val hasTorch: Boolean = false,
     val torchEnabled: Boolean = false,
     val detectionEnabled: Boolean = true,
+    val whitelistEnabled: Boolean = true,
+    val motionEnabled: Boolean = false,
+    val motionSensitivity: MotionSensitivity = MotionSensitivity.MEDIUM,
+    val zoneMask: Int = ServerConfig.ALL_ZONES_MASK,
+    val watermarkEnabled: Boolean = true,
+    val isArmedNow: Boolean = true,
+    val sirenPlaying: Boolean = false,
+    val motionPercent: Int = 0,
+    val recognizedTrustedName: String? = null,
     val actualFps: Int = 0,
     val lastFaceCount: Int = 0,
     val lastAlertTimestampMs: Long = 0L,
@@ -49,10 +60,13 @@ interface CctvServiceController {
     fun switchCamera()
     fun toggleTorch()
     fun toggleDetection()
+    fun toggleSiren()
     fun setPreset(preset: ResolutionPreset)
     fun captureManualSnapshotFromPhone()
+    fun captureLiveFaceForEnrollment(onResult: (android.graphics.Bitmap?) -> Unit)
     fun reloadConfig(restartServerIfPortChanged: Boolean)
     fun notifySnapshotsChanged()
+    fun notifyTrustedFacesChanged()
 }
 
 object CctvRuntimeHub {
@@ -94,6 +108,9 @@ object CctvRuntimeHub {
                 connectedClients = 0,
                 actualFps = 0,
                 torchEnabled = false,
+                sirenPlaying = false,
+                motionPercent = 0,
+                recognizedTrustedName = null,
                 lastFaceCount = 0,
                 startedAtMs = 0L,
                 errorMessage = errorMessage

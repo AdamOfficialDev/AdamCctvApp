@@ -30,6 +30,17 @@ enum class CameraFacing(val id: String, val label: String) {
     }
 }
 
+enum class MotionSensitivity(val id: String, val label: String, val thresholdPct: Int) {
+    LOW("LOW", "Rendah", 14),
+    MEDIUM("MEDIUM", "Sedang", 8),
+    HIGH("HIGH", "Tinggi", 4);
+
+    companion object {
+        fun fromId(id: String?): MotionSensitivity =
+            entries.firstOrNull { it.id == id } ?: MEDIUM
+    }
+}
+
 data class ServerConfig(
     val activePin: String,
     val pinHashHex: String,
@@ -39,11 +50,30 @@ data class ServerConfig(
     val targetFps: Int = ResolutionPreset.MEDIUM_720P.defaultFps,
     val cooldownSeconds: Int = DEFAULT_COOLDOWN_SECONDS,
     val detectionEnabled: Boolean = true,
+    val trustedWhitelistEnabled: Boolean = true,
+    val faceMatchThreshold: Float = DEFAULT_FACE_MATCH_THRESHOLD,
+    val motionDetectionEnabled: Boolean = false,
+    val motionSensitivity: MotionSensitivity = MotionSensitivity.MEDIUM,
+    val zoneMask: Int = ALL_ZONES_MASK,
+    val scheduleEnabled: Boolean = false,
+    val scheduleStartMinute: Int = 22 * 60, // 22:00
+    val scheduleEndMinute: Int = 6 * 60,    // 06:00
+    val watermarkEnabled: Boolean = true,
     val minFaceSizeRatio: Float = DEFAULT_MIN_FACE_SIZE,
     val retentionDays: Int = DEFAULT_RETENTION_DAYS,
     val cameraFacing: CameraFacing = CameraFacing.BACK,
     val autoAudioAlertWeb: Boolean = false
 ) {
+    fun isArmedNow(minuteOfDay: Int): Boolean {
+        if (!scheduleEnabled) return true
+        return if (scheduleStartMinute <= scheduleEndMinute) {
+            minuteOfDay in scheduleStartMinute..scheduleEndMinute
+        } else {
+            // Overnight window (e.g. 22:00 -> 06:00)
+            minuteOfDay >= scheduleStartMinute || minuteOfDay <= scheduleEndMinute
+        }
+    }
+
     companion object {
         const val DEFAULT_PORT = 8080
         const val MIN_PORT = 1024
@@ -51,6 +81,8 @@ data class ServerConfig(
         const val DEFAULT_COOLDOWN_SECONDS = 10
         const val DEFAULT_RETENTION_DAYS = 7
         const val DEFAULT_MIN_FACE_SIZE = 0.12f
+        const val DEFAULT_FACE_MATCH_THRESHOLD = 0.78f
+        const val ALL_ZONES_MASK = 0b111_111_111
         const val MIN_PIN_LENGTH = 4
         const val MAX_PIN_LENGTH = 6
     }

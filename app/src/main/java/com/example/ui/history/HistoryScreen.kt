@@ -56,7 +56,7 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.io.File
 
 private enum class HistoryFilter {
-    ALL, FACE, MANUAL
+    ALL, FACE, MOTION, MANUAL
 }
 
 @Composable
@@ -73,13 +73,15 @@ fun HistoryScreen(
     var confirmClearAll by remember { mutableStateOf(false) }
 
     val faceEventsCount = remember(events) { events.count { it.faceCount > 0 } }
-    val manualEventsCount = remember(events) { events.count { it.faceCount == 0 } }
+    val motionEventsCount = remember(events) { events.count { it.triggerType == "MOTION_AUTO" } }
+    val manualEventsCount = remember(events) { events.count { it.faceCount == 0 && it.triggerType != "MOTION_AUTO" } }
 
     val filteredEvents = remember(events, activeFilter) {
         when (activeFilter) {
             HistoryFilter.ALL -> events
             HistoryFilter.FACE -> events.filter { it.faceCount > 0 }
-            HistoryFilter.MANUAL -> events.filter { it.faceCount == 0 }
+            HistoryFilter.MOTION -> events.filter { it.triggerType == "MOTION_AUTO" }
+            HistoryFilter.MANUAL -> events.filter { it.faceCount == 0 && it.triggerType != "MOTION_AUTO" }
         }
     }
 
@@ -157,9 +159,11 @@ fun HistoryScreen(
             Row(modifier = Modifier.fillMaxWidth()) {
                 KpiCell("TOTAL", "${events.size}", isAlert = false, Modifier.weight(1f))
                 VerticalDivider(modifier = Modifier.height(58.dp), thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-                KpiCell("WAJAH", "$faceEventsCount", isAlert = faceEventsCount > 0, Modifier.weight(1f))
+                KpiCell("ASING", "$faceEventsCount", isAlert = faceEventsCount > 0, Modifier.weight(1f))
                 VerticalDivider(modifier = Modifier.height(58.dp), thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-                KpiCell("STORAGE", Formatters.formatBytes(totalStorageBytes), isAlert = false, Modifier.weight(1.2f))
+                KpiCell("GERAK", "$motionEventsCount", isAlert = motionEventsCount > 0, Modifier.weight(1f))
+                VerticalDivider(modifier = Modifier.height(58.dp), thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                KpiCell("SIZE", Formatters.formatBytes(totalStorageBytes), isAlert = false, Modifier.weight(1.2f))
             }
             Column(
                 modifier = Modifier
@@ -205,12 +209,13 @@ fun HistoryScreen(
         SegmentedBar(
             options = listOf(
                 "SEMUA (${events.size})",
-                "WAJAH ($faceEventsCount)",
+                "ASING ($faceEventsCount)",
+                "GERAK ($motionEventsCount)",
                 "MANUAL ($manualEventsCount)"
             ),
             selectedIndex = activeFilter.ordinal,
             onSelect = { idx -> activeFilter = HistoryFilter.entries[idx] },
-            highlightAlert = activeFilter == HistoryFilter.FACE,
+            highlightAlert = activeFilter == HistoryFilter.FACE || activeFilter == HistoryFilter.MOTION,
             testTagPrefix = "history_filter"
         )
 
@@ -263,12 +268,14 @@ fun HistoryScreen(
                     }
                     items(dayEvents, key = { it.id }) { event ->
                         val isFace = event.faceCount > 0
+                        val isMotion = event.triggerType == "MOTION_AUTO"
+                        val isAlertEv = isFace || isMotion
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .border(
                                     width = 1.dp,
-                                    color = if (isFace) MaterialTheme.colorScheme.error.copy(alpha = 0.75f)
+                                    color = if (isAlertEv) MaterialTheme.colorScheme.error.copy(alpha = 0.75f)
                                     else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
                                     shape = RoundedCornerShape(2.dp)
                                 )
@@ -286,7 +293,7 @@ fun HistoryScreen(
                                     modifier = Modifier
                                         .align(Alignment.TopStart)
                                         .background(
-                                            if (isFace) MaterialTheme.colorScheme.error
+                                            if (isAlertEv) MaterialTheme.colorScheme.error
                                             else MaterialTheme.colorScheme.background
                                         )
                                         .padding(horizontal = 4.dp, vertical = 2.dp)
@@ -298,7 +305,7 @@ fun HistoryScreen(
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 9.sp
                                         ),
-                                        color = if (isFace) MaterialTheme.colorScheme.onError
+                                        color = if (isAlertEv) MaterialTheme.colorScheme.onError
                                         else MaterialTheme.colorScheme.onBackground
                                     )
                                 }
@@ -313,9 +320,13 @@ fun HistoryScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     StatusTag(
-                                        label = if (isFace) "${event.faceCount} WAJAH" else "MANUAL",
-                                        isAlert = isFace,
-                                        filled = isFace
+                                        label = when {
+                                            isFace -> "${event.faceCount} ASING"
+                                            isMotion -> "GERAKAN"
+                                            else -> "MANUAL"
+                                        },
+                                        isAlert = isAlertEv,
+                                        filled = isAlertEv
                                     )
                                     Text(
                                         text = if (event.cameraFacing == "FRONT") "DEPAN" else "BELAKANG",
@@ -334,7 +345,14 @@ fun HistoryScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${Formatters.formatBytes(event.fileSizeBytes)}  •  ${if (event.triggerType == "MANUAL_WEB") "WEB" else if (event.triggerType == "MANUAL_PHONE") "HP" else "AI AUTO"}",
+                                    text = "${Formatters.formatBytes(event.fileSizeBytes)}  •  ${
+                                        when (event.triggerType) {
+                                            "MANUAL_WEB" -> "WEB"
+                                            "MANUAL_PHONE" -> "HP"
+                                            "MOTION_AUTO" -> "SENSOR GERAK"
+                                            else -> "AI AUTO"
+                                        }
+                                    }",
                                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f)
                                 )

@@ -654,10 +654,16 @@ fun SnapshotPreviewDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f)
                     ) {
+                        val isMotion = event.triggerType == "MOTION_AUTO"
+                        val isAlertEv = event.faceCount > 0 || isMotion
                         StatusTag(
-                            label = if (event.faceCount > 0) "${event.faceCount} WAJAH" else "MANUAL",
-                            isAlert = event.faceCount > 0,
-                            filled = event.faceCount > 0
+                            label = when {
+                                event.faceCount > 0 -> "${event.faceCount} ASING"
+                                isMotion -> "GERAKAN"
+                                else -> "MANUAL"
+                            },
+                            isAlert = isAlertEv,
+                            filled = isAlertEv
                         )
                         Text(
                             text = "#${event.id.toString().padStart(4, '0')}",
@@ -804,14 +810,92 @@ fun ThumbnailImage(
     }
 }
 
+@Composable
+fun ZoneGridSelector(
+    mask: Int,
+    onChange: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val labels = listOf("TL", "TC", "TR", "ML", "MC", "MR", "BL", "BC", "BR")
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (row in 0..2) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    for (col in 0..2) {
+                        val bit = row * 3 + col
+                        val active = (mask and (1 shl bit)) != 0
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 52.dp)
+                                .background(
+                                    if (active) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.background,
+                                    RoundedCornerShape(2.dp)
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (active) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
+                                    shape = RoundedCornerShape(2.dp)
+                                )
+                                .clickable {
+                                    val next = mask xor (1 shl bit)
+                                    if (next != 0) onChange(next)
+                                }
+                                .testTag("zone_cell_$bit"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = labels[bit],
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = if (active) MaterialTheme.colorScheme.onError
+                                else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FlatOutlineButton(
+                text = "Semua",
+                onClick = { onChange(0b111_111_111) },
+                modifier = Modifier.weight(1f)
+            )
+            FlatOutlineButton(
+                text = "Tengah",
+                onClick = { onChange(1 shl 4) },
+                modifier = Modifier.weight(1f)
+            )
+            FlatOutlineButton(
+                text = "Bawah",
+                onClick = { onChange(0b111_000_000) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
 object Formatters {
+    private val ID_LOCALE = Locale.forLanguageTag("id-ID")
+
     fun formatDateTime(timestampMs: Long): String {
-        val sdf = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale("id", "ID"))
+        val sdf = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", ID_LOCALE)
         return sdf.format(Date(timestampMs))
     }
 
     fun formatTimeOnly(timestampMs: Long): String {
-        val sdf = SimpleDateFormat("HH:mm:ss", Locale("id", "ID"))
+        val sdf = SimpleDateFormat("HH:mm:ss", ID_LOCALE)
         return sdf.format(Date(timestampMs))
     }
 
@@ -822,7 +906,7 @@ object Formatters {
         return when {
             sameDay(target, today) -> "HARI INI"
             sameDay(target, yesterday) -> "KEMARIN"
-            else -> SimpleDateFormat("dd MMM yyyy", Locale("id", "ID")).format(Date(timestampMs)).uppercase(Locale("id", "ID"))
+            else -> SimpleDateFormat("dd MMM yyyy", ID_LOCALE).format(Date(timestampMs)).uppercase(ID_LOCALE)
         }
     }
 
@@ -832,6 +916,11 @@ object Formatters {
         val m = (totalSec % 3600L) / 60L
         val s = totalSec % 60L
         return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+    }
+
+    fun formatMinutesOfDay(minuteOfDay: Int): String {
+        val safe = minuteOfDay.coerceIn(0, 1439)
+        return String.format(Locale.US, "%02d:%02d", safe / 60, safe % 60)
     }
 
     private fun sameDay(a: Calendar, b: Calendar): Boolean =

@@ -52,8 +52,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.core.config.MotionSensitivity
 import com.example.core.config.ResolutionPreset
 import com.example.core.config.ServerConfig
+import com.example.data.local.TrustedFace
 import com.example.ui.components.FlatOutlineButton
 import com.example.ui.components.FlatPanel
 import com.example.ui.components.FlatPrimaryButton
@@ -62,11 +64,27 @@ import com.example.ui.components.PinDigitBoxes
 import com.example.ui.components.SegmentedBar
 import com.example.ui.components.StatusTag
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import java.io.File
 
 @Composable
 fun SettingsScreen(
     config: ServerConfig?,
+    trustedFaces: List<TrustedFace>,
+    isEnrollingFace: Boolean,
+    isCameraRunning: Boolean,
     totalStorageBytes: Long,
+    resolveFaceThumbnail: (String) -> File?,
+    onToggleWhitelist: () -> Unit,
+    onUpdateMatchThreshold: (Float) -> Unit,
+    onEnrollFaceFromUri: (Uri, String) -> Unit,
+    onEnrollFaceFromLive: (String) -> Unit,
+    onToggleTrustedFace: (Long, Boolean) -> Unit,
+    onDeleteTrustedFace: (Long) -> Unit,
+    onToggleMotion: () -> Unit,
+    onUpdateMotionSensitivity: (MotionSensitivity) -> Unit,
+    onUpdateZoneMask: (Int) -> Unit,
+    onUpdateSchedule: (Boolean, Int, Int) -> Unit,
+    onToggleWatermark: () -> Unit,
     onUpdatePin: (String) -> Unit,
     onRegeneratePin: () -> Unit,
     onUpdatePort: (String) -> Unit,
@@ -147,6 +165,21 @@ fun SettingsScreen(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // 00 // Trusted Face Whitelist
+        TrustedFacesPanel(
+            config = config,
+            trustedFaces = trustedFaces,
+            isEnrolling = isEnrollingFace,
+            isCameraRunning = isCameraRunning,
+            resolveFaceThumbnail = resolveFaceThumbnail,
+            onToggleWhitelist = onToggleWhitelist,
+            onUpdateMatchThreshold = onUpdateMatchThreshold,
+            onEnrollFromUri = onEnrollFaceFromUri,
+            onEnrollFromLive = onEnrollFaceFromLive,
+            onToggleFace = onToggleTrustedFace,
+            onDeleteFace = onDeleteTrustedFace
+        )
+
         // 01 // Security / PIN Console
         FlatPanel(
             headerIndex = "01",
@@ -365,6 +398,16 @@ fun SettingsScreen(
                 )
             }
         }
+
+        // 03B // Motion Detection, 3x3 ROI Zones, Watermark & Schedule
+        MotionZoneAndSchedulePanel(
+            config = config,
+            onToggleMotion = onToggleMotion,
+            onUpdateMotionSensitivity = onUpdateMotionSensitivity,
+            onUpdateZoneMask = onUpdateZoneMask,
+            onUpdateSchedule = onUpdateSchedule,
+            onToggleWatermark = onToggleWatermark
+        )
 
         // 04 // Storage & Retention Diagnostics
         FlatPanel(

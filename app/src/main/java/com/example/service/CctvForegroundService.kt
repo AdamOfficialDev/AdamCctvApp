@@ -17,7 +17,9 @@ import androidx.lifecycle.lifecycleScope
 import com.example.MainActivity
 import com.example.R
 import com.example.camera.CameraEngine
+import com.example.core.audio.SirenPlayer
 import com.example.core.config.ConfigStore
+import com.example.core.config.MotionSensitivity
 import com.example.core.config.ResolutionPreset
 import com.example.core.config.ServerConfig
 import com.example.core.network.NetworkMonitor
@@ -26,6 +28,7 @@ import com.example.data.local.SnapshotStorage
 import com.example.data.local.TriggerType
 import com.example.data.local.WatchNodeDatabase
 import com.example.data.repository.DetectionRepository
+import com.example.data.repository.TrustedFaceRepository
 import com.example.server.LocalHttpServer
 import com.example.server.ServerControlDelegate
 import kotlinx.coroutines.Dispatchers
@@ -40,13 +43,16 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
 
     private lateinit var configStore: ConfigStore
     private lateinit var repository: DetectionRepository
+    private lateinit var trustedFaceRepo: TrustedFaceRepository
     private lateinit var authManager: PinAuthManager
     private lateinit var cameraEngine: CameraEngine
     private lateinit var httpServer: LocalHttpServer
+    private lateinit var sirenPlayer: SirenPlayer
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var telemetryJob: Job? = null
     private var retentionJob: Job? = null
+    private var facesObserverJob: Job? = null
 
     @Volatile
     private var currentConfig: ServerConfig? = null
@@ -61,7 +67,12 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
         configStore = ConfigStore(applicationContext)
         val db = WatchNodeDatabase.getInstance(applicationContext)
         repository = DetectionRepository(db.detectionDao(), SnapshotStorage(applicationContext))
+        trustedFaceRepo = TrustedFaceRepository(applicationContext, db.trustedFaceDao())
         authManager = PinAuthManager()
+        sirenPlayer = SirenPlayer { playing ->
+            CctvRuntimeHub.updateState { it.copy(sirenPlaying = playing) }
+            httpServer.broadcastStatus()
+        }
 
         cameraEngine = CameraEngine(
             context = applicationContext,
@@ -69,21 +80,38 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
             onStreamFrame = { jpeg ->
                 httpServer.publishFrame(jpeg)
             },
-            onFaceAlert = { jpegBytes, faceCount, facing ->
+            onUnknownFaceAlert = { jpegBytes, unknownCount, facing ->
                 lifecycleScope.launch(Dispatchers.IO) {
                     val event = repository.saveSnapshotEvent(
                         jpegBytes = jpegBytes,
-                        faceCount = faceCount,
+                        faceCount = unknownCount,
                         cameraFacing = facing.id,
                         triggerType = TriggerType.FACE_AUTO
                     )
                     CctvRuntimeHub.updateState {
                         it.copy(
                             lastAlertTimestampMs = event.timestampMs,
-                            lastAlertFaceCount = faceCount
+                            lastAlertFaceCount = unknownCount
                         )
                     }
-                    httpServer.broadcastFaceAlert(event)
+                    httpServer.broadcastFaceAlert(event, "face_alert")
+                }
+            },
+            onTrustedFaceSeen = { name, score ->
+                httpServer.broadcastActivityLog("DIKENAL: $name (${(score * 100).toInt()}%) — alert dilewati")
+            },
+            onMotionAlert = { jpegBytes, motionPct, facing ->
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val event = repository.saveSnapshotEvent(
+                        jpegBytes = jpegBytes,
+                        faceCount = 0,
+                        cameraFacing = facing.id,
+                        triggerType = TriggerType.MOTION_AUTO
+                    )
+                    CctvRuntimeHub.updateState {
+                        it.copy(lastAlertTimestampMs = event.timestampMs)
+                    }
+                    httpServer.broadcastFaceAlert(event, "motion_alert", extraMotionPct = motionPct)
                 }
             },
             onStatusChanged = { cam ->
@@ -94,6 +122,9 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
                         torchEnabled = cam.torchEnabled,
                         actualFps = cam.actualFps,
                         lastFaceCount = cam.lastFaceCount,
+                        recognizedTrustedName = cam.recognizedTrustedName,
+                        motionPercent = cam.motionPercent,
+                        isArmedNow = cam.isArmedNow,
                         errorMessage = cam.errorMessage ?: prev.errorMessage
                     )
                 }
@@ -103,11 +134,18 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
         httpServer = LocalHttpServer(
             authManager = authManager,
             repository = repository,
+            trustedFaceRepo = trustedFaceRepo,
             controlDelegate = this,
             onClientCountChanged = { count ->
                 CctvRuntimeHub.updateState { it.copy(connectedClients = count) }
             }
         )
+
+        facesObserverJob = lifecycleScope.launch(Dispatchers.IO) {
+            trustedFaceRepo.allFaces.collect { list ->
+                cameraEngine.updateTrustedFaces(list.filter { it.enabled })
+            }
+        }
 
         CctvRuntimeHub.registerController(this)
     }
@@ -121,9 +159,7 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
             }
             ACTION_START, null -> {
                 startForegroundWithNotification("Menyiapkan kamera dan server lokal...")
-                lifecycleScope.launch(Dispatchers.IO) {
-                    bootCctv()
-                }
+                lifecycleScope.launch(Dispatchers.IO) { bootCctv() }
             }
         }
         return START_STICKY
@@ -149,25 +185,18 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
 
         val serverResult = httpServer.start(config.port)
         if (serverResult.isFailure) {
-            val msg = "Port ${config.port} sedang dipakai atau tidak tersedia."
-            CctvRuntimeHub.resetToStopped(msg)
+            CctvRuntimeHub.resetToStopped("Port ${config.port} sedang dipakai atau tidak tersedia.")
             stopSelf()
             return
         }
 
         acquireWakeLock()
-
-        cameraEngine.start(
-            facing = config.cameraFacing,
-            preset = config.resolutionPreset,
-            fps = config.targetFps,
-            detectionOn = config.detectionEnabled,
-            cooldownSeconds = config.cooldownSeconds,
-            minFaceRatio = config.minFaceSizeRatio
-        )
+        cameraEngine.updateTrustedFaces(trustedFaceRepo.getAllEnabled())
+        cameraEngine.start(config)
 
         val net = NetworkMonitor.getLocalIpv4Info()
         val (batteryPct, charging) = NetworkMonitor.getBatteryStatus(applicationContext)
+        syncRuntimeConfigIntoHub(config)
         CctvRuntimeHub.updateState {
             it.copy(
                 status = ServiceStatus.RUNNING,
@@ -175,9 +204,6 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
                 interfaceName = net.interfaceName,
                 isHotspotLikely = net.isHotspotLikely,
                 port = config.port,
-                cameraFacing = config.cameraFacing,
-                resolutionPreset = config.resolutionPreset,
-                detectionEnabled = config.detectionEnabled,
                 batteryPct = batteryPct,
                 isCharging = charging,
                 startedAtMs = System.currentTimeMillis(),
@@ -194,11 +220,26 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
         startRetentionLoop()
     }
 
+    private fun syncRuntimeConfigIntoHub(config: ServerConfig) {
+        CctvRuntimeHub.updateState {
+            it.copy(
+                cameraFacing = config.cameraFacing,
+                resolutionPreset = config.resolutionPreset,
+                detectionEnabled = config.detectionEnabled,
+                whitelistEnabled = config.trustedWhitelistEnabled,
+                motionEnabled = config.motionDetectionEnabled,
+                motionSensitivity = config.motionSensitivity,
+                zoneMask = config.zoneMask,
+                watermarkEnabled = config.watermarkEnabled
+            )
+        }
+    }
+
     private fun startTelemetryLoop() {
         telemetryJob?.cancel()
         telemetryJob = lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
-                delay(5_000L)
+                delay(2_500L)
                 val net = NetworkMonitor.getLocalIpv4Info()
                 val (batteryPct, charging) = NetworkMonitor.getBatteryStatus(applicationContext)
                 val prevUrl = CctvRuntimeHub.state.value.accessUrl
@@ -229,7 +270,6 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
                 try {
                     repository.pruneExpiredEvents(ServerConfig.DEFAULT_RETENTION_DAYS)
                 } catch (_: Exception) {
-                    // Best-effort pruning
                 }
                 delay(RETENTION_CHECK_INTERVAL_MS)
             }
@@ -241,9 +281,7 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
     }
 
     override fun switchCamera() {
-        lifecycleScope.launch(Dispatchers.IO) {
-            switchCameraAndAwait()
-        }
+        lifecycleScope.launch(Dispatchers.IO) { switchCameraAndAwait() }
     }
 
     private suspend fun switchCameraAndAwait() {
@@ -253,21 +291,19 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
         cameraEngine.switchCamera(next)
         CctvRuntimeHub.updateState { it.copy(cameraFacing = next, torchEnabled = false) }
         httpServer.broadcastStatus()
+        httpServer.broadcastActivityLog("Kamera diganti ke ${next.label}")
     }
 
     override fun toggleTorch() {
         val next = !CctvRuntimeHub.state.value.torchEnabled
-        val ok = cameraEngine.setTorch(next)
-        if (ok) {
+        if (cameraEngine.setTorch(next)) {
             CctvRuntimeHub.updateState { it.copy(torchEnabled = next) }
             httpServer.broadcastStatus()
         }
     }
 
     override fun toggleDetection() {
-        lifecycleScope.launch(Dispatchers.IO) {
-            toggleDetectionAndAwait()
-        }
+        lifecycleScope.launch(Dispatchers.IO) { toggleDetectionAndAwait() }
     }
 
     private suspend fun toggleDetectionAndAwait(): Boolean {
@@ -275,21 +311,25 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
         configStore.updateDetectionEnabled(next)
         val cfg = configStore.configFlow.first()
         currentConfig = cfg
-        cameraEngine.updateRuntimeSettings(
-            fps = cfg.targetFps,
-            detectionOn = cfg.detectionEnabled,
-            cooldownSeconds = cfg.cooldownSeconds,
-            minFaceRatio = cfg.minFaceSizeRatio
-        )
-        CctvRuntimeHub.updateState { it.copy(detectionEnabled = next) }
+        cameraEngine.updateRuntimeConfig(cfg)
+        syncRuntimeConfigIntoHub(cfg)
         httpServer.broadcastStatus()
+        httpServer.broadcastActivityLog("Deteksi wajah: ${if (next) "AKTIF" else "JEDA"}")
         return next
     }
 
-    override fun setPreset(preset: ResolutionPreset) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            setPresetAndAwait(preset)
+    override fun toggleSiren() {
+        if (sirenPlayer.isPlaying) {
+            sirenPlayer.stop()
+            httpServer.broadcastActivityLog("Sirine darurat dimatikan")
+        } else {
+            sirenPlayer.start()
+            httpServer.broadcastActivityLog("SIRINE DARURAT DIAKTIFKAN")
         }
+    }
+
+    override fun setPreset(preset: ResolutionPreset) {
+        lifecycleScope.launch(Dispatchers.IO) { setPresetAndAwait(preset) }
     }
 
     private suspend fun setPresetAndAwait(preset: ResolutionPreset) {
@@ -297,32 +337,39 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
         val cfg = configStore.configFlow.first()
         currentConfig = cfg
         cameraEngine.updateResolutionPreset(preset, cfg.targetFps)
-        CctvRuntimeHub.updateState { it.copy(resolutionPreset = preset) }
+        syncRuntimeConfigIntoHub(cfg)
         httpServer.broadcastStatus()
+        httpServer.broadcastActivityLog("Kualitas stream: ${preset.label}")
     }
 
     override fun captureManualSnapshotFromPhone() {
+        lifecycleScope.launch(Dispatchers.IO) { saveManualSnapshot(TriggerType.MANUAL_PHONE) }
+    }
+
+    override fun captureLiveFaceForEnrollment(onResult: (android.graphics.Bitmap?) -> Unit) {
         lifecycleScope.launch(Dispatchers.IO) {
-            saveManualSnapshot(TriggerType.MANUAL_PHONE)
+            val bmp = cameraEngine.captureUprightFrameForEnrollment()
+            onResult(bmp)
         }
     }
 
     override fun reloadConfig(restartServerIfPortChanged: Boolean) {
         lifecycleScope.launch(Dispatchers.IO) {
+            val prevCfg = currentConfig
             val cfg = configStore.ensureInitialized()
             currentConfig = cfg
-            authManager.updateCredentials(
-                saltHex = cfg.pinSaltHex,
-                hashHex = cfg.pinHashHex,
-                invalidateSessions = true
-            )
-            cameraEngine.updateRuntimeSettings(
-                fps = cfg.targetFps,
-                detectionOn = cfg.detectionEnabled,
-                cooldownSeconds = cfg.cooldownSeconds,
-                minFaceRatio = cfg.minFaceSizeRatio
-            )
-            cameraEngine.updateResolutionPreset(cfg.resolutionPreset, cfg.targetFps)
+            val pinChanged = prevCfg == null ||
+                prevCfg.pinHashHex != cfg.pinHashHex ||
+                prevCfg.pinSaltHex != cfg.pinSaltHex
+            if (pinChanged) {
+                authManager.updateCredentials(
+                    saltHex = cfg.pinSaltHex,
+                    hashHex = cfg.pinHashHex,
+                    invalidateSessions = true
+                )
+            }
+            cameraEngine.updateRuntimeConfig(cfg)
+            syncRuntimeConfigIntoHub(cfg)
 
             if (restartServerIfPortChanged && cfg.port != activePort) {
                 val res = httpServer.start(cfg.port)
@@ -332,16 +379,8 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
                     val url = CctvRuntimeHub.state.value.accessUrl
                     updateNotificationText(url?.let { "Akses: $it" } ?: "Menunggu koneksi Wi-Fi / hotspot")
                 } else {
-                    CctvRuntimeHub.updateState {
-                        it.copy(errorMessage = "Gagal pindah ke port ${cfg.port}.")
-                    }
+                    CctvRuntimeHub.updateState { it.copy(errorMessage = "Gagal pindah ke port ${cfg.port}.") }
                 }
-            }
-            CctvRuntimeHub.updateState {
-                it.copy(
-                    resolutionPreset = cfg.resolutionPreset,
-                    detectionEnabled = cfg.detectionEnabled
-                )
             }
             httpServer.broadcastStatus()
         }
@@ -349,6 +388,13 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
 
     override fun notifySnapshotsChanged() {
         httpServer.broadcastSnapshotsChanged()
+    }
+
+    override fun notifyTrustedFacesChanged() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            cameraEngine.updateTrustedFaces(trustedFaceRepo.getAllEnabled())
+            httpServer.broadcastFacesChanged()
+        }
     }
 
     override fun getStatusJson(connectedClients: Int): JSONObject {
@@ -364,6 +410,15 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
             put("hasTorch", state.hasTorch)
             put("torchEnabled", state.torchEnabled)
             put("detectionEnabled", state.detectionEnabled)
+            put("whitelistEnabled", cfg?.trustedWhitelistEnabled ?: state.whitelistEnabled)
+            put("motionEnabled", cfg?.motionDetectionEnabled ?: state.motionEnabled)
+            put("motionSensitivity", (cfg?.motionSensitivity ?: state.motionSensitivity).id)
+            put("motionPercent", state.motionPercent)
+            put("zoneMask", cfg?.zoneMask ?: state.zoneMask)
+            put("watermarkEnabled", cfg?.watermarkEnabled ?: state.watermarkEnabled)
+            put("isArmedNow", state.isArmedNow)
+            put("sirenPlaying", state.sirenPlaying)
+            put("recognizedTrustedName", state.recognizedTrustedName ?: "")
             put("lastFaceCount", state.lastFaceCount)
             put("batteryPct", state.batteryPct)
             put("isCharging", state.isCharging)
@@ -379,17 +434,67 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
             }
             "toggle_torch" -> {
                 val next = !CctvRuntimeHub.state.value.torchEnabled
-                val ok = cameraEngine.setTorch(next)
-                if (ok) {
+                if (cameraEngine.setTorch(next)) {
                     CctvRuntimeHub.updateState { it.copy(torchEnabled = next) }
                     true to if (next) "Senter dinyalakan" else "Senter dimatikan"
-                } else {
-                    false to "Kamera aktif tidak memiliki senter"
-                }
+                } else false to "Kamera aktif tidak memiliki senter"
             }
             "toggle_detection" -> {
                 val next = toggleDetectionAndAwait()
                 true to if (next) "Deteksi wajah aktif" else "Deteksi wajah dijeda"
+            }
+            "toggle_whitelist" -> {
+                val next = !(currentConfig?.trustedWhitelistEnabled ?: true)
+                configStore.updateWhitelistEnabled(next)
+                val cfg = configStore.configFlow.first()
+                currentConfig = cfg
+                cameraEngine.updateRuntimeConfig(cfg)
+                syncRuntimeConfigIntoHub(cfg)
+                httpServer.broadcastActivityLog("Whitelist wajah dikenal: ${if (next) "ON" else "OFF"}")
+                true to if (next) "Abaikan wajah dikenal aktif" else "Semua wajah akan memicu alert"
+            }
+            "toggle_motion" -> {
+                val next = !(currentConfig?.motionDetectionEnabled ?: false)
+                configStore.updateMotionEnabled(next)
+                val cfg = configStore.configFlow.first()
+                currentConfig = cfg
+                cameraEngine.updateRuntimeConfig(cfg)
+                syncRuntimeConfigIntoHub(cfg)
+                httpServer.broadcastActivityLog("Deteksi gerakan: ${if (next) "ON" else "OFF"}")
+                true to if (next) "Deteksi gerakan aktif" else "Deteksi gerakan dimatikan"
+            }
+            "set_motion_sensitivity" -> {
+                val sens = MotionSensitivity.fromId(value)
+                configStore.updateMotionSensitivity(sens)
+                val cfg = configStore.configFlow.first()
+                currentConfig = cfg
+                cameraEngine.updateRuntimeConfig(cfg)
+                syncRuntimeConfigIntoHub(cfg)
+                true to "Sensitivitas gerak: ${sens.label}"
+            }
+            "set_zone_mask" -> {
+                val mask = value.toIntOrNull() ?: return false to "Mask zona tidak valid"
+                configStore.updateZoneMask(mask)
+                val cfg = configStore.configFlow.first()
+                currentConfig = cfg
+                cameraEngine.updateRuntimeConfig(cfg)
+                syncRuntimeConfigIntoHub(cfg)
+                httpServer.broadcastActivityLog("Zona aktif ROI diperbarui")
+                true to "Zona deteksi diperbarui"
+            }
+            "toggle_watermark" -> {
+                val next = !(currentConfig?.watermarkEnabled ?: true)
+                configStore.updateWatermarkEnabled(next)
+                val cfg = configStore.configFlow.first()
+                currentConfig = cfg
+                cameraEngine.updateRuntimeConfig(cfg)
+                syncRuntimeConfigIntoHub(cfg)
+                true to if (next) "Watermark aktif" else "Watermark dimatikan"
+            }
+            "toggle_siren" -> {
+                toggleSiren()
+                val playing = sirenPlayer.isPlaying
+                true to if (playing) "Sirine darurat dinyalakan" else "Sirine dimatikan"
             }
             "manual_snapshot" -> {
                 val ok = saveManualSnapshot(TriggerType.MANUAL_WEB)
@@ -414,12 +519,14 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
             triggerType = triggerType
         )
         httpServer.broadcastSnapshotsChanged()
+        httpServer.broadcastActivityLog("Snapshot manual (${if (triggerType == TriggerType.MANUAL_WEB) "Web" else "HP"})")
         return true
     }
 
     private fun stopCctvAndSelf() {
         telemetryJob?.cancel()
         retentionJob?.cancel()
+        sirenPlayer.stop()
         httpServer.stop()
         cameraEngine.stop()
         releaseWakeLock()
@@ -431,6 +538,8 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
     override fun onDestroy() {
         telemetryJob?.cancel()
         retentionJob?.cancel()
+        facesObserverJob?.cancel()
+        sirenPlayer.stop()
         httpServer.release()
         cameraEngine.release()
         releaseWakeLock()
@@ -452,9 +561,7 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
 
     private fun releaseWakeLock() {
         try {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
-            }
+            if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
         }
         wakeLock = null
@@ -485,9 +592,7 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val stopIntent = Intent(this, CctvForegroundService::class.java).apply {
-            action = ACTION_STOP
-        }
+        val stopIntent = Intent(this, CctvForegroundService::class.java).apply { action = ACTION_STOP }
         val stopPending = PendingIntent.getService(
             this,
             1,
@@ -514,19 +619,14 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
     private fun startForegroundWithNotification(text: String) {
         val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            )
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
     }
 
     private fun updateNotificationText(text: String) {
-        val nm = getSystemService(NotificationManager::class.java) ?: return
-        nm.notify(NOTIFICATION_ID, buildNotification(text))
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification(text))
     }
 
     companion object {
@@ -538,17 +638,16 @@ class CctvForegroundService : LifecycleService(), ServerControlDelegate, CctvSer
         const val ACTION_STOP = "com.example.action.STOP_CCTV"
 
         fun start(context: Context) {
-            val intent = Intent(context, CctvForegroundService::class.java).apply {
-                action = ACTION_START
-            }
-            ContextCompat.startForegroundService(context, intent)
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, CctvForegroundService::class.java).apply { action = ACTION_START }
+            )
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, CctvForegroundService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            context.startService(
+                Intent(context, CctvForegroundService::class.java).apply { action = ACTION_STOP }
+            )
         }
     }
 }

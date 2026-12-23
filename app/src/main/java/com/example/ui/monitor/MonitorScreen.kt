@@ -43,9 +43,13 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.DirectionsRun
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -102,6 +106,9 @@ fun MonitorScreen(
     onSwitchCamera: () -> Unit,
     onToggleTorch: () -> Unit,
     onToggleDetection: () -> Unit,
+    onToggleWhitelist: () -> Unit,
+    onToggleMotion: () -> Unit,
+    onToggleSiren: () -> Unit,
     onCaptureSnapshot: () -> Unit,
     onSelectPreset: (ResolutionPreset) -> Unit,
     onOpenHistory: () -> Unit,
@@ -313,15 +320,31 @@ fun MonitorScreen(
                                 isAlert = faceActiveNow,
                                 showCrosshair = true
                             )
+                            val trustedName = serviceState.recognizedTrustedName
+                            if (!trustedName.isNullOrBlank() && serviceState.detectionEnabled) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .padding(top = 18.dp)
+                                ) {
+                                    StatusTag(
+                                        label = "DIKENAL: $trustedName",
+                                        isAlert = false,
+                                        filled = true
+                                    )
+                                }
+                            }
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.BottomStart)
                                     .padding(18.dp)
                             ) {
                                 StatusTag(
-                                    label = if (serviceState.detectionEnabled) "AI WAJAH: ON" else "AI WAJAH: PAUSE",
+                                    label = if (!serviceState.isArmedNow) "QUIET"
+                                    else if (serviceState.detectionEnabled) "AI WAJAH: ON"
+                                    else "AI WAJAH: PAUSE",
                                     isAlert = faceActiveNow,
-                                    filled = faceActiveNow
+                                    filled = faceActiveNow || !serviceState.isArmedNow
                                 )
                             }
                             Box(
@@ -390,6 +413,14 @@ fun MonitorScreen(
                                 .testTag("stop_cctv_button")
                         )
                         FlatOutlineButton(
+                            text = if (serviceState.sirenPlaying) "Stop" else "Sirine",
+                            icon = if (serviceState.sirenPlaying) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                            active = serviceState.sirenPlaying,
+                            isAlert = true,
+                            onClick = onToggleSiren,
+                            modifier = Modifier.testTag("toggle_siren_button")
+                        )
+                        FlatOutlineButton(
                             text = "Gelap",
                             icon = Icons.Default.VisibilityOff,
                             onClick = { dimGuardEnabled = true },
@@ -404,6 +435,51 @@ fun MonitorScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("start_cctv_button")
+                        )
+                    }
+                }
+
+                // Live Motion Sensor Meter Strip
+                val motionOn = config?.motionDetectionEnabled ?: serviceState.motionEnabled
+                if (isRunning && motionOn) {
+                    val threshold = (config?.motionSensitivity ?: serviceState.motionSensitivity).thresholdPct
+                    val motionAlertNow = serviceState.motionPercent >= threshold
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                1.dp,
+                                if (motionAlertNow) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
+                                RoundedCornerShape(2.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "GERAK",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = if (motionAlertNow) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onBackground
+                        )
+                        FlatLevelMeter(
+                            fraction = (serviceState.motionPercent / 35f).coerceIn(0f, 1f),
+                            isAlert = motionAlertNow,
+                            segments = 12,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${serviceState.motionPercent}%",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = if (motionAlertNow) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onBackground
                         )
                     }
                 }
@@ -660,6 +736,34 @@ fun MonitorScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("manual_snapshot_button")
+                        )
+                    }
+                    HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                    val wlOn = config?.trustedWhitelistEnabled ?: serviceState.whitelistEnabled
+                    val motionOnGrid = config?.motionDetectionEnabled ?: serviceState.motionEnabled
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        ConsoleKey(
+                            label = "WHITELIST",
+                            value = if (wlOn) "AKTIF" else "OFF",
+                            icon = Icons.Default.VerifiedUser,
+                            active = wlOn,
+                            enabled = true,
+                            onClick = onToggleWhitelist,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("toggle_whitelist_button")
+                        )
+                        VerticalDivider(modifier = Modifier.height(68.dp), thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                        ConsoleKey(
+                            label = "GERAKAN",
+                            value = if (motionOnGrid) "AKTIF" else "OFF",
+                            icon = Icons.Default.DirectionsRun,
+                            active = motionOnGrid,
+                            enabled = true,
+                            onClick = onToggleMotion,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("toggle_motion_button")
                         )
                     }
                     HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))

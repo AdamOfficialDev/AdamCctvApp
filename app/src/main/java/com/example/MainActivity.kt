@@ -104,6 +104,8 @@ fun WatchNodeApp(viewModel: CctvViewModel = viewModel()) {
     val serviceState by viewModel.serviceState.collectAsStateWithLifecycle()
     val config by viewModel.configState.collectAsStateWithLifecycle()
     val events by viewModel.events.collectAsStateWithLifecycle()
+    val trustedFaces by viewModel.trustedFaces.collectAsStateWithLifecycle()
+    val isEnrollingFace by viewModel.isEnrollingFace.collectAsStateWithLifecycle()
     val todayCount by viewModel.todayCount.collectAsStateWithLifecycle()
     val totalStorageBytes by viewModel.totalStorageBytes.collectAsStateWithLifecycle()
     val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
@@ -302,6 +304,9 @@ fun WatchNodeApp(viewModel: CctvViewModel = viewModel()) {
                             onSwitchCamera = viewModel::switchCamera,
                             onToggleTorch = viewModel::toggleTorch,
                             onToggleDetection = viewModel::toggleDetection,
+                            onToggleWhitelist = viewModel::toggleWhitelist,
+                            onToggleMotion = viewModel::toggleMotion,
+                            onToggleSiren = viewModel::toggleSiren,
                             onCaptureSnapshot = viewModel::captureManualSnapshot,
                             onSelectPreset = viewModel::setResolutionPreset,
                             onOpenHistory = { currentTab = WatchNodeTab.HISTORY },
@@ -319,7 +324,22 @@ fun WatchNodeApp(viewModel: CctvViewModel = viewModel()) {
 
                         WatchNodeTab.SETTINGS -> SettingsScreen(
                             config = config,
+                            trustedFaces = trustedFaces,
+                            isEnrollingFace = isEnrollingFace,
+                            isCameraRunning = isRunning,
                             totalStorageBytes = totalStorageBytes,
+                            resolveFaceThumbnail = viewModel::resolveFaceThumbnail,
+                            onToggleWhitelist = viewModel::toggleWhitelist,
+                            onUpdateMatchThreshold = viewModel::updateFaceMatchThreshold,
+                            onEnrollFaceFromUri = viewModel::enrollFaceFromUri,
+                            onEnrollFaceFromLive = viewModel::enrollFaceFromLiveCamera,
+                            onToggleTrustedFace = viewModel::toggleTrustedFace,
+                            onDeleteTrustedFace = viewModel::deleteTrustedFace,
+                            onToggleMotion = viewModel::toggleMotion,
+                            onUpdateMotionSensitivity = viewModel::updateMotionSensitivity,
+                            onUpdateZoneMask = viewModel::updateZoneMask,
+                            onUpdateSchedule = viewModel::updateSchedule,
+                            onToggleWatermark = viewModel::toggleWatermark,
                             onUpdatePin = viewModel::updatePin,
                             onRegeneratePin = viewModel::regenerateRandomPin,
                             onUpdatePort = viewModel::updatePort,
@@ -360,7 +380,7 @@ private fun FlatBottomDock(
                 }
                 if (idx > 0) {
                     VerticalDivider(
-                        modifier = Modifier.height(60.dp),
+                        modifier = Modifier.height(64.dp),
                         thickness = 1.dp,
                         color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
                     )
@@ -368,7 +388,7 @@ private fun FlatBottomDock(
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 60.dp)
+                        .height(64.dp)
                         .background(MaterialTheme.colorScheme.background)
                         .clickable { onSelectTab(tab) }
                         .testTag("nav_${tab.route}"),
@@ -384,27 +404,33 @@ private fun FlatBottomDock(
                                 else MaterialTheme.colorScheme.background
                             )
                     )
-                    Spacer(Modifier.weight(1f))
-                    Icon(
-                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                        contentDescription = label,
-                        tint = if (selected) MaterialTheme.colorScheme.onBackground
-                        else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = displayLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                            letterSpacing = 0.8.sp
-                        ),
-                        color = if (selected) MaterialTheme.colorScheme.onBackground
-                        else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f),
-                        maxLines = 1
-                    )
-                    Spacer(Modifier.weight(1f))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                            contentDescription = label,
+                            tint = if (selected) MaterialTheme.colorScheme.onBackground
+                            else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = displayLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                letterSpacing = 0.8.sp
+                            ),
+                            color = if (selected) MaterialTheme.colorScheme.onBackground
+                            else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f),
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }

@@ -4,6 +4,7 @@ import com.example.core.security.AuthResult
 import com.example.core.security.PinAuthManager
 import com.example.data.local.DetectionEvent
 import com.example.data.repository.DetectionRepository
+import com.example.data.repository.TrustedFaceRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +37,7 @@ interface ServerControlDelegate {
 class LocalHttpServer(
     private val authManager: PinAuthManager,
     private val repository: DetectionRepository,
+    private val trustedFaceRepo: TrustedFaceRepository,
     private val controlDelegate: ServerControlDelegate,
     private val onClientCountChanged: (Int) -> Unit
 ) {
@@ -51,9 +53,6 @@ class LocalHttpServer(
     @Volatile
     private var isRunning: Boolean = false
 
-    @Volatile
-    private var boundPort: Int = -1
-
     fun start(port: Int): Result<Int> {
         stop()
         return try {
@@ -62,7 +61,6 @@ class LocalHttpServer(
                 bind(InetSocketAddress("0.0.0.0", port))
             }
             serverSocket = socket
-            boundPort = port
             isRunning = true
 
             acceptJob = scope.launch {
@@ -87,11 +85,7 @@ class LocalHttpServer(
         isRunning = false
         acceptJob?.cancel()
         acceptJob = null
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
-            // Safe close
-        }
+        try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
         sseClients.forEach { it.close() }
         sseClients.clear()
@@ -109,28 +103,42 @@ class LocalHttpServer(
         frameFlow.tryEmit(jpegBytes)
     }
 
-    fun broadcastFaceAlert(event: DetectionEvent) {
+    fun broadcastFaceAlert(event: DetectionEvent, eventName: String = "face_alert", extraMotionPct: Int = 0) {
         if (!isRunning || sseClients.isEmpty()) return
         val json = JSONObject().apply {
             put("id", event.id)
             put("timestampMs", event.timestampMs)
             put("faceCount", event.faceCount)
+            put("motionPct", extraMotionPct)
             put("cameraFacing", event.cameraFacing)
             put("triggerType", event.triggerType)
             put("imageFileName", event.imageFileName)
         }.toString()
-        broadcastSseEvent("face_alert", json)
+        broadcastSseEvent(eventName, json)
+    }
+
+    fun broadcastActivityLog(message: String) {
+        if (!isRunning || sseClients.isEmpty()) return
+        val json = JSONObject()
+            .put("timestampMs", System.currentTimeMillis())
+            .put("message", message)
+            .toString()
+        broadcastSseEvent("activity", json)
     }
 
     fun broadcastStatus() {
         if (!isRunning || sseClients.isEmpty()) return
-        val status = controlDelegate.getStatusJson(computeConnectedClients()).toString()
-        broadcastSseEvent("status", status)
+        broadcastSseEvent("status", controlDelegate.getStatusJson(computeConnectedClients()).toString())
     }
 
     fun broadcastSnapshotsChanged() {
         if (!isRunning || sseClients.isEmpty()) return
         broadcastSseEvent("snapshots_changed", "{}")
+    }
+
+    fun broadcastFacesChanged() {
+        if (!isRunning || sseClients.isEmpty()) return
+        broadcastSseEvent("faces_changed", "{}")
     }
 
     private fun broadcastSseEvent(eventName: String, jsonPayload: String) {
@@ -144,10 +152,8 @@ class LocalHttpServer(
         }
     }
 
-    private fun computeConnectedClients(): Int {
-        // Count unique active viewer channels (prefer max of SSE or MJPEG viewers)
-        return maxOf(streamClientsCount.get(), sseClients.size)
-    }
+    private fun computeConnectedClients(): Int =
+        maxOf(streamClientsCount.get(), sseClients.size)
 
     private fun notifyClientCount() {
         onClientCountChanged(computeConnectedClients())
@@ -176,9 +182,8 @@ class LocalHttpServer(
                 if (line.isEmpty()) break
                 val colon = line.indexOf(':')
                 if (colon > 0) {
-                    val key = line.substring(0, colon).trim().lowercase()
-                    val value = line.substring(colon + 1).trim()
-                    headers[key] = value
+                    headers[line.substring(0, colon).trim().lowercase()] =
+                        line.substring(colon + 1).trim()
                 }
             }
 
@@ -192,9 +197,7 @@ class LocalHttpServer(
                     readTotal += read
                 }
                 String(buf, 0, readTotal)
-            } else {
-                ""
-            }
+            } else ""
 
             val sessionToken = authManager.extractTokenFromCookie(headers["cookie"])
             val isAuthed = authManager.isValidSession(sessionToken)
@@ -207,39 +210,30 @@ class LocalHttpServer(
                 }
 
                 method == "POST" && path == "/api/login" -> {
-                    val pin = try {
-                        JSONObject(body).optString("pin", "")
-                    } catch (_: Exception) {
-                        ""
-                    }
+                    val pin = try { JSONObject(body).optString("pin", "") } catch (_: Exception) { "" }
                     when (val result = authManager.authenticate(pin, clientIp)) {
                         is AuthResult.Success -> {
                             val cookie = "${PinAuthManager.SESSION_COOKIE_NAME}=${result.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400"
-                            val payload = JSONObject().put("ok", true).toString()
                             sendText(
                                 output = output,
                                 code = 200,
                                 status = "OK",
                                 contentType = "application/json; charset=utf-8",
-                                body = payload,
+                                body = JSONObject().put("ok", true).toString(),
                                 extraHeaders = listOf("Set-Cookie: $cookie")
                             )
                         }
-
                         is AuthResult.InvalidPin -> {
-                            val payload = JSONObject()
-                                .put("ok", false)
-                                .put("message", "PIN salah. Sisa percobaan: ${result.remainingAttempts}.")
-                                .toString()
-                            sendText(output, 401, "Unauthorized", "application/json; charset=utf-8", payload)
+                            sendText(
+                                output, 401, "Unauthorized", "application/json; charset=utf-8",
+                                JSONObject().put("ok", false).put("message", "PIN salah. Sisa percobaan: ${result.remainingAttempts}.").toString()
+                            )
                         }
-
                         is AuthResult.LockedOut -> {
-                            val payload = JSONObject()
-                                .put("ok", false)
-                                .put("message", "Terlalu banyak percobaan gagal. Coba lagi dalam ${result.retryAfterSeconds} detik.")
-                                .toString()
-                            sendText(output, 429, "Too Many Requests", "application/json; charset=utf-8", payload)
+                            sendText(
+                                output, 429, "Too Many Requests", "application/json; charset=utf-8",
+                                JSONObject().put("ok", false).put("message", "Terlalu banyak percobaan. Tunggu ${result.retryAfterSeconds} detik.").toString()
+                            )
                         }
                     }
                 }
@@ -248,43 +242,27 @@ class LocalHttpServer(
                     authManager.revokeSession(sessionToken)
                     val clearCookie = "${PinAuthManager.SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
                     sendText(
-                        output = output,
-                        code = 200,
-                        status = "OK",
-                        contentType = "application/json; charset=utf-8",
-                        body = "{\"ok\":true}",
-                        extraHeaders = listOf("Set-Cookie: $clearCookie")
+                        output, 200, "OK", "application/json; charset=utf-8",
+                        "{\"ok\":true}", listOf("Set-Cookie: $clearCookie")
                     )
                 }
 
-                path == "/favicon.ico" -> {
-                    sendText(output, 204, "No Content", "text/plain", "")
-                }
+                path == "/favicon.ico" -> sendText(output, 204, "No Content", "text/plain", "")
 
-                // All remaining routes require valid PIN session
                 !isAuthed -> {
                     sendText(output, 401, "Unauthorized", "application/json; charset=utf-8", "{\"error\":\"unauthorized\"}")
                 }
 
-                method == "GET" && path == "/stream" -> {
-                    handleMjpegStream(socket, output)
-                }
+                method == "GET" && path == "/stream" -> handleMjpegStream(socket, output)
 
-                method == "GET" && path == "/events" -> {
-                    handleSseStream(socket, output)
-                }
+                method == "GET" && path == "/events" -> handleSseStream(socket, output)
 
                 method == "GET" && path == "/api/status" -> {
-                    val json = controlDelegate.getStatusJson(computeConnectedClients()).toString()
-                    sendText(output, 200, "OK", "application/json; charset=utf-8", json)
+                    sendText(output, 200, "OK", "application/json; charset=utf-8", controlDelegate.getStatusJson(computeConnectedClients()).toString())
                 }
 
                 method == "POST" && path == "/api/control" -> {
-                    val jsonObj = try {
-                        JSONObject(body)
-                    } catch (_: Exception) {
-                        JSONObject()
-                    }
+                    val jsonObj = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
                     val action = jsonObj.optString("action", "")
                     val value = jsonObj.optString("value", "")
                     val (ok, message) = controlDelegate.handleControl(action, value)
@@ -298,7 +276,7 @@ class LocalHttpServer(
                 }
 
                 method == "GET" && path == "/api/snapshots" -> {
-                    val events = repository.getRecentEvents(limit = 60)
+                    val events = repository.getRecentEvents(limit = 80)
                     val arr = JSONArray()
                     events.forEach { ev ->
                         arr.put(
@@ -312,19 +290,13 @@ class LocalHttpServer(
                                 .put("fileSizeBytes", ev.fileSizeBytes)
                         )
                     }
-                    val bodyJson = JSONObject().put("items", arr).toString()
-                    sendText(output, 200, "OK", "application/json; charset=utf-8", bodyJson)
+                    sendText(output, 200, "OK", "application/json; charset=utf-8", JSONObject().put("items", arr).toString())
                 }
 
                 method == "GET" && path == "/api/snapshots/file" -> {
-                    val name = queryParams["name"].orEmpty()
-                    val file = repository.resolveSnapshotFile(name)
-                    if (file == null) {
-                        sendText(output, 404, "Not Found", "text/plain", "Snapshot not found")
-                    } else {
-                        val bytes = file.readBytes()
-                        sendBinary(output, 200, "OK", "image/jpeg", bytes)
-                    }
+                    val file = repository.resolveSnapshotFile(queryParams["name"].orEmpty())
+                    if (file == null) sendText(output, 404, "Not Found", "text/plain", "Snapshot not found")
+                    else sendBinary(output, 200, "OK", "image/jpeg", file.readBytes())
                 }
 
                 method == "DELETE" && path == "/api/snapshots" -> {
@@ -333,13 +305,7 @@ class LocalHttpServer(
                         sendText(output, 400, "Bad Request", "application/json; charset=utf-8", "{\"ok\":false}")
                     } else {
                         val deleted = repository.deleteEvent(id)
-                        sendText(
-                            output,
-                            if (deleted) 200 else 404,
-                            if (deleted) "OK" else "Not Found",
-                            "application/json; charset=utf-8",
-                            JSONObject().put("ok", deleted).toString()
-                        )
+                        sendText(output, if (deleted) 200 else 404, if (deleted) "OK" else "Not Found", "application/json; charset=utf-8", JSONObject().put("ok", deleted).toString())
                         if (deleted) broadcastSnapshotsChanged()
                     }
                 }
@@ -350,17 +316,58 @@ class LocalHttpServer(
                     broadcastSnapshotsChanged()
                 }
 
-                else -> {
-                    sendText(output, 404, "Not Found", "text/plain", "Not Found")
+                // Trusted Faces API
+                method == "GET" && path == "/api/faces" -> {
+                    val faces = trustedFaceRepo.allFaces.first()
+                    val arr = JSONArray()
+                    faces.forEach { f ->
+                        arr.put(
+                            JSONObject()
+                                .put("id", f.id)
+                                .put("name", f.name)
+                                .put("enabled", f.enabled)
+                                .put("thumbnailFileName", f.thumbnailFileName)
+                                .put("createdAtMs", f.createdAtMs)
+                        )
+                    }
+                    sendText(output, 200, "OK", "application/json; charset=utf-8", JSONObject().put("items", arr).toString())
                 }
+
+                method == "GET" && path == "/api/faces/file" -> {
+                    val file = trustedFaceRepo.resolveThumbnailFile(queryParams["name"].orEmpty())
+                    if (file == null) sendText(output, 404, "Not Found", "text/plain", "Not found")
+                    else sendBinary(output, 200, "OK", "image/jpeg", file.readBytes())
+                }
+
+                method == "POST" && path == "/api/faces/toggle" -> {
+                    val obj = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+                    val id = obj.optLong("id", -1L)
+                    val enabled = obj.optBoolean("enabled", true)
+                    if (id <= 0L) {
+                        sendText(output, 400, "Bad Request", "application/json; charset=utf-8", "{\"ok\":false}")
+                    } else {
+                        trustedFaceRepo.setEnabled(id, enabled)
+                        broadcastFacesChanged()
+                        sendText(output, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}")
+                    }
+                }
+
+                method == "DELETE" && path == "/api/faces" -> {
+                    val id = queryParams["id"]?.toLongOrNull()
+                    if (id == null) {
+                        sendText(output, 400, "Bad Request", "application/json; charset=utf-8", "{\"ok\":false}")
+                    } else {
+                        val deleted = trustedFaceRepo.deleteFace(id)
+                        if (deleted) broadcastFacesChanged()
+                        sendText(output, if (deleted) 200 else 404, if (deleted) "OK" else "Not Found", "application/json; charset=utf-8", JSONObject().put("ok", deleted).toString())
+                    }
+                }
+
+                else -> sendText(output, 404, "Not Found", "text/plain", "Not Found")
             }
         } catch (_: Exception) {
-            // Client disconnected or malformed request; safely ignored
         } finally {
-            try {
-                socket.close()
-            } catch (_: Exception) {
-            }
+            try { socket.close() } catch (_: Exception) {}
         }
     }
 
@@ -381,11 +388,8 @@ class LocalHttpServer(
         try {
             out.write(headers)
             out.flush()
-
-            // Wait for first frame briefly if camera is warming up
             val firstFrame = frameFlow.replayCache.lastOrNull() ?: frameFlow.first()
             writeMjpegPart(out, firstFrame)
-
             frameFlow.collect { frame ->
                 if (!currentCoroutineContext().isActive || !isRunning || socket.isClosed) {
                     throw IllegalStateException("Stream closed")
@@ -393,7 +397,6 @@ class LocalHttpServer(
                 writeMjpegPart(out, frame)
             }
         } catch (_: Exception) {
-            // Client disconnected
         } finally {
             streamClientsCount.decrementAndGet().coerceAtLeast(0)
             notifyClientCount()
@@ -429,17 +432,14 @@ class LocalHttpServer(
         sseClients.add(client)
         notifyClientCount()
         try {
-            // Send initial telemetry snapshot immediately
             val initStatus = controlDelegate.getStatusJson(computeConnectedClients()).toString()
             client.send("event: status\ndata: $initStatus\n\n".toByteArray(Charsets.UTF_8))
-
             val heartbeat = ": keep-alive\n\n".toByteArray(Charsets.UTF_8)
             while (currentCoroutineContext().isActive && isRunning && !socket.isClosed) {
                 delay(15_000L)
                 if (!client.send(heartbeat)) break
             }
         } catch (_: Exception) {
-            // Closed
         } finally {
             sseClients.remove(client)
             client.close()
@@ -465,21 +465,14 @@ class LocalHttpServer(
                 "X-Content-Type-Options: nosniff\r\n" +
                 "X-Frame-Options: DENY\r\n" +
                 "Connection: close\r\n" +
-                extra +
-                "\r\n"
+                extra + "\r\n"
             ).toByteArray(Charsets.US_ASCII)
         output.write(head)
         if (bodyBytes.isNotEmpty()) output.write(bodyBytes)
         output.flush()
     }
 
-    private fun sendBinary(
-        output: OutputStream,
-        code: Int,
-        status: String,
-        contentType: String,
-        data: ByteArray
-    ) {
+    private fun sendBinary(output: OutputStream, code: Int, status: String, contentType: String, data: ByteArray) {
         val head = (
             "HTTP/1.1 $code $status\r\n" +
                 "Content-Type: $contentType\r\n" +
@@ -498,33 +491,24 @@ class LocalHttpServer(
         return query.split("&").mapNotNull { pair ->
             val idx = pair.indexOf('=')
             if (idx <= 0) return@mapNotNull null
-            val key = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
-            val value = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
-            key to value
+            URLDecoder.decode(pair.substring(0, idx), "UTF-8") to
+                URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
         }.toMap()
     }
 
-    private class SseClient(
-        private val socket: Socket,
-        private val output: OutputStream
-    ) {
+    private class SseClient(private val socket: Socket, private val output: OutputStream) {
         @Synchronized
-        fun send(bytes: ByteArray): Boolean {
-            return try {
-                if (socket.isClosed) return false
+        fun send(bytes: ByteArray): Boolean = try {
+            if (socket.isClosed) false
+            else {
                 output.write(bytes)
                 output.flush()
                 true
-            } catch (_: Exception) {
-                false
             }
-        }
+        } catch (_: Exception) { false }
 
         fun close() {
-            try {
-                socket.close()
-            } catch (_: Exception) {
-            }
+            try { socket.close() } catch (_: Exception) {}
         }
     }
 

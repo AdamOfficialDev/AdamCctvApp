@@ -7,13 +7,22 @@ import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.YuvImage
 import androidx.camera.core.ImageProxy
 import java.io.ByteArrayOutputStream
 
+data class LabeledFaceBox(
+    val rect: Rect,
+    val label: String,
+    val isTrusted: Boolean
+)
+
 object YuvFrameConverter {
 
     private const val ALERT_RED = 0xFFE53935.toInt()
+    private const val CLEAN_WHITE = 0xFFF5F5F5.toInt()
+    private const val CHARCOAL_BG = 0xFF121212.toInt()
 
     fun imageProxyToNv21(image: ImageProxy): ByteArray {
         val yPlane = image.planes[0]
@@ -26,7 +35,6 @@ object YuvFrameConverter {
         val uvSize = ySize / 2
         val nv21 = ByteArray(ySize + uvSize)
 
-        // Copy Y plane row-by-row to respect rowStride and pixelStride
         val yBuffer = yPlane.buffer
         val yRowStride = yPlane.rowStride
         val yPixelStride = yPlane.pixelStride
@@ -52,7 +60,6 @@ object YuvFrameConverter {
             }
         }
 
-        // Interleave V and U planes into NV21 format (VU)
         val uBuffer = uPlane.buffer
         val vBuffer = vPlane.buffer
         val uvRowStride = uPlane.rowStride
@@ -76,6 +83,34 @@ object YuvFrameConverter {
         return nv21
     }
 
+    fun nv21ToUprightBitmap(
+        nv21: ByteArray,
+        width: Int,
+        height: Int,
+        rotationDegrees: Int,
+        mirrorHorizontal: Boolean,
+        quality: Int = 80
+    ): Bitmap? {
+        val rawStream = ByteArrayOutputStream()
+        YuvImage(nv21, ImageFormat.NV21, width, height, null)
+            .compressToJpeg(Rect(0, 0, width, height), quality.coerceIn(45, 95), rawStream)
+        val rawBytes = rawStream.toByteArray()
+        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+        if (rotationDegrees == 0 && !mirrorHorizontal) return decoded
+
+        val matrix = Matrix().apply {
+            if (rotationDegrees != 0) postRotate(rotationDegrees.toFloat())
+            if (mirrorHorizontal) postScale(-1f, 1f)
+        }
+        return try {
+            val transformed = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (transformed !== decoded) decoded.recycle()
+            transformed
+        } catch (_: OutOfMemoryError) {
+            decoded
+        }
+    }
+
     fun nv21ToRotatedJpeg(
         nv21: ByteArray,
         width: Int,
@@ -83,25 +118,22 @@ object YuvFrameConverter {
         rotationDegrees: Int,
         mirrorHorizontal: Boolean,
         quality: Int,
-        faceBoxes: List<Rect> = emptyList()
+        labeledBoxes: List<LabeledFaceBox> = emptyList(),
+        watermarkText: String? = null
     ): ByteArray {
         val rawStream = ByteArrayOutputStream()
         YuvImage(nv21, ImageFormat.NV21, width, height, null)
             .compressToJpeg(Rect(0, 0, width, height), quality.coerceIn(45, 95), rawStream)
         val rawBytes = rawStream.toByteArray()
 
-        if (rotationDegrees == 0 && !mirrorHorizontal && faceBoxes.isEmpty()) {
+        if (rotationDegrees == 0 && !mirrorHorizontal && labeledBoxes.isEmpty() && watermarkText.isNullOrBlank()) {
             return rawBytes
         }
 
         val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return rawBytes
         val matrix = Matrix().apply {
-            if (rotationDegrees != 0) {
-                postRotate(rotationDegrees.toFloat())
-            }
-            if (mirrorHorizontal) {
-                postScale(-1f, 1f)
-            }
+            if (rotationDegrees != 0) postRotate(rotationDegrees.toFloat())
+            if (mirrorHorizontal) postScale(-1f, 1f)
         }
 
         val transformed = try {
@@ -114,9 +146,16 @@ object YuvFrameConverter {
             return rawBytes
         }
 
-        val finalBitmap = if (faceBoxes.isNotEmpty()) {
+        val needsOverlay = labeledBoxes.isNotEmpty() || !watermarkText.isNullOrBlank()
+        val finalBitmap = if (needsOverlay) {
             val mutable = transformed.copy(Bitmap.Config.ARGB_8888, true)
-            drawAlertBrackets(mutable, faceBoxes)
+            val canvas = Canvas(mutable)
+            if (labeledBoxes.isNotEmpty()) {
+                drawLabeledBrackets(canvas, mutable.width, mutable.height, labeledBoxes)
+            }
+            if (!watermarkText.isNullOrBlank()) {
+                drawWatermarkBar(canvas, mutable.width, mutable.height, watermarkText)
+            }
             if (transformed !== decoded && transformed !== mutable) {
                 transformed.recycle()
             }
@@ -135,37 +174,74 @@ object YuvFrameConverter {
         return out.toByteArray()
     }
 
-    private fun drawAlertBrackets(bitmap: Bitmap, boxes: List<Rect>) {
-        val canvas = Canvas(bitmap)
-        val strokeWidth = (minOf(bitmap.width, bitmap.height) * 0.008f).coerceIn(3f, 8f)
+    private fun drawLabeledBrackets(
+        canvas: Canvas,
+        bmpW: Int,
+        bmpH: Int,
+        boxes: List<LabeledFaceBox>
+    ) {
+        val strokeWidth = (minOf(bmpW, bmpH) * 0.007f).coerceIn(3f, 7f)
+        val textSize = (minOf(bmpW, bmpH) * 0.032f).coerceIn(14f, 26f)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = ALERT_RED
             style = Paint.Style.STROKE
             this.strokeWidth = strokeWidth
             strokeCap = Paint.Cap.SQUARE
         }
-        for (rect in boxes) {
-            val left = rect.left.coerceIn(0, bitmap.width - 1).toFloat()
-            val top = rect.top.coerceIn(0, bitmap.height - 1).toFloat()
-            val right = rect.right.coerceIn(0, bitmap.width - 1).toFloat()
-            val bottom = rect.bottom.coerceIn(0, bitmap.height - 1).toFloat()
+        val tagBgPaint = Paint().apply { style = Paint.Style.FILL }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.textSize = textSize
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+
+        for (item in boxes) {
+            val rect = item.rect
+            val left = rect.left.coerceIn(0, bmpW - 1).toFloat()
+            val top = rect.top.coerceIn(0, bmpH - 1).toFloat()
+            val right = rect.right.coerceIn(0, bmpW - 1).toFloat()
+            val bottom = rect.bottom.coerceIn(0, bmpH - 1).toFloat()
             val w = right - left
             val h = bottom - top
-            if (w <= 4f || h <= 4f) continue
+            if (w <= 6f || h <= 6f) continue
             val len = minOf(w, h) * 0.28f
 
-            // Top-left
+            val frameColor = if (item.isTrusted) CLEAN_WHITE else ALERT_RED
+            paint.color = frameColor
+
             canvas.drawLine(left, top, left + len, top, paint)
             canvas.drawLine(left, top, left, top + len, paint)
-            // Top-right
             canvas.drawLine(right - len, top, right, top, paint)
             canvas.drawLine(right, top, right, top + len, paint)
-            // Bottom-left
             canvas.drawLine(left, bottom - len, left, bottom, paint)
             canvas.drawLine(left, bottom, left + len, bottom, paint)
-            // Bottom-right
             canvas.drawLine(right - len, bottom, right, bottom, paint)
             canvas.drawLine(right, bottom - len, right, bottom, paint)
+
+            val padX = 8f
+            val padY = 5f
+            val tw = textPaint.measureText(item.label)
+            val th = textSize
+            val labelTop = (top - th - padY * 2f).coerceAtLeast(0f)
+            tagBgPaint.color = if (item.isTrusted) CHARCOAL_BG else ALERT_RED
+            textPaint.color = CLEAN_WHITE
+            canvas.drawRect(left, labelTop, (left + tw + padX * 2f).coerceAtMost(bmpW.toFloat()), labelTop + th + padY * 2f, tagBgPaint)
+            canvas.drawText(item.label, left + padX, labelTop + th + padY * 0.6f, textPaint)
         }
+    }
+
+    private fun drawWatermarkBar(canvas: Canvas, bmpW: Int, bmpH: Int, text: String) {
+        val textSize = (minOf(bmpW, bmpH) * 0.025f).coerceIn(12f, 20f)
+        val padH = textSize * 0.55f
+        val barH = textSize + padH * 2f
+        val bgPaint = Paint().apply {
+            color = 0xCC121212.toInt()
+            style = Paint.Style.FILL
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = CLEAN_WHITE
+            this.textSize = textSize
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        canvas.drawRect(0f, bmpH - barH, bmpW.toFloat(), bmpH.toFloat(), bgPaint)
+        canvas.drawText(text, padH, bmpH - padH * 1.15f, textPaint)
     }
 }
